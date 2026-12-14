@@ -584,7 +584,7 @@ function renderAll() {
 
 function syncControlButtons() {
     for (const def of CONTROL_DEFS) {
-        if (ctrlButtons[def.key]) ctrlButtons[def.key].textContent = def.opts[ui[def.key]];
+        if (ctrlButtons[def.key]) ctrlButtons[def.key].value = String(ui[def.key]);
     }
 }
 
@@ -605,12 +605,13 @@ function setupControls() {
         const lab = document.createElement('span');
         lab.className = 'ctrl-name';
         lab.textContent = def.label;
-        const btn = document.createElement('button');
-        btn.className = 'ctrl-val';
-        btn.textContent = def.opts[ui[def.key]];
-        btn.addEventListener('click', () => {
-            ui[def.key] = (ui[def.key] + 1) % def.opts.length;
-            btn.textContent = def.opts[ui[def.key]];
+        const btn = document.createElement('select');   // a dropdown of the setting's options
+        btn.className = 'ctrl-val ctrl-select';
+        btn.setAttribute('aria-label', def.label);
+        def.opts.forEach((o, i) => btn.add(new Option(o, String(i))));
+        btn.value = String(ui[def.key]);
+        btn.addEventListener('change', () => {
+            ui[def.key] = +btn.value;
             regenerate(false);
         });
         ctrlButtons[def.key] = btn;
