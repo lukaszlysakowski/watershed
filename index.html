@@ -219,6 +219,47 @@
 
         div.ctrl { cursor: default; }
 
+        /* ── TITLE ──────────────────────────────── */
+
+        .title-head {
+            padding: 14px 16px 6px;
+            font-size: 8px;
+            font-weight: 500;
+            letter-spacing: 0.16em;
+            color: var(--muted);
+            text-transform: uppercase;
+            border-top: 1px solid var(--border);
+            margin-top: 8px;
+        }
+        .title-range { display: flex; align-items: center; gap: 6px; }
+        .title-range input[type=range] { width: 84px; accent-color: var(--accent-lo); }
+        .title-range .ctrl-val { min-width: 38px; }
+
+        /* ── PRESETS ────────────────────────────── */
+
+        .seed-line {
+            font-size: 9px;
+            color: var(--muted);
+            letter-spacing: 0.04em;
+            padding: 2px 0 1px;
+        }
+        .seed-line span { color: var(--text); }
+
+        .preset-select {
+            flex: 2;
+            min-width: 0;
+            padding: 5px 4px;
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 2px;
+            color: var(--text);
+            font-family: var(--font);
+            font-size: 9px;
+            outline: none;
+            cursor: pointer;
+        }
+        .preset-select:hover { border-color: var(--accent-lo); }
+
         /* ── STAGE ──────────────────────────────── */
 
         .stage {
@@ -243,6 +284,17 @@
         </div>
         <div class="sidebar-body" id="controls"></div>
         <div class="sidebar-footer">
+            <div class="seed-line">seed <span id="seedDisplay">-</span></div>
+            <div class="act-row">
+                <button class="act" id="btn-preset-save" title="Save the seed and settings as a named preset">save</button>
+                <select class="preset-select" id="savedPresets" title="Load a saved preset"><option value="">load preset…</option></select>
+                <button class="act" id="btn-preset-delete" title="Delete the selected preset">delete</button>
+            </div>
+            <div class="act-row">
+                <button class="act" id="btn-preset-export" title="Download all presets as a .json file">export presets</button>
+                <button class="act" id="btn-preset-import" title="Add presets from a .json file">import presets</button>
+                <input type="file" id="presetFile" accept=".json,application/json" style="display:none">
+            </div>
             <div class="act-row">
                 <button class="act primary" id="btn-random">randomize</button>
                 <button class="act" id="btn-refresh">refresh</button>
@@ -257,7 +309,7 @@
     <main class="stage"><div id="canvas-container"></div></main>
 </div>
 <script src="p5.min.js"></script>
-<script src="index.js?v=20261213d"></script>
+<script src="index.js?v=20261213e"></script>
 <script>
 // Plot button: sends buildSVG() to the AxiDraw plot service (~/claude/self-redaction/plotter).
 // Added only when the page is served from this computer; the hosted page is unchanged.

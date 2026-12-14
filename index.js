@@ -3,6 +3,189 @@
 
 const CS = 2170;
 const PAD = Math.round(CS * 0.04);
+
+// Paper: the square piece stays square and is centred on a sheet with the paper's proportions
+// (portrait, same width). 'original' is the old 2170 × 2170 square sheet.
+const PAPERS = {
+    '11x17':  { label: '11×17"',  ratio: 11 / 17 },
+    '12x18':  { label: '12×18"',  ratio: 12 / 18 },
+    a3:       { label: 'A3',      ratio: 297 / 420 },
+    a4:       { label: 'A4',      ratio: 210 / 297 },
+    letter:   { label: 'Letter',  ratio: 8.5 / 11 },
+    original: { label: 'original (cropped)', ratio: 1 }
+};
+const PAPER_KEYS = Object.keys(PAPERS);
+const PAPER_KEY = 'watershed-paper';
+let SH = CS;      // sheet height
+let OY = 0;       // vertical offset of the square piece on the sheet
+let lastPaper = null;
+
+// --- title: plotted in a single-line font as its own pass (ported from the redaction plotter) ---
+// Its SVG layer is stroked #aaaaaa so the Plot and Serial Plot pop-ups treat it as the title pass;
+// on screen it is drawn #222.
+const TITLE_FONTS = [
+    { id: 'Consolines', label: 'Consolines' },
+    { id: 'ReliefSingleLine', label: 'Relief' },
+    { id: 'Apple410', label: 'Apple 410' }
+];
+const TITLE_COLOR = '#aaaaaa', TITLE_SCREEN_COLOR = '#222222';
+const title = { show: true, font: TITLE_FONTS[0].id, sizeMm: 2.5, fromBottom: 2 };
+const titleFontCache = {};
+let titleFont = null;
+
+async function loadTitleFont(name) {
+    name = TITLE_FONTS.some(f => f.id === name) ? name : TITLE_FONTS[0].id;
+    try {
+        if (!titleFontCache[name]) {
+            const resp = await fetch('fonts/' + name + '.svg');
+            if (!resp.ok) throw new Error('fonts/' + name + '.svg: HTTP ' + resp.status);
+            titleFontCache[name] = parseSVGFont(await resp.text());
+        }
+        titleFont = titleFontCache[name];
+        title.font = name;
+        syncTitleControls();
+        if (state.paths.length) renderAll();
+    } catch (e) {
+        console.warn('Title font not loaded:', e.message);
+    }
+}
+
+// Lets the Plot and Serial Plot pop-ups offer the same font choice.
+window.PlotTitleFont = {
+    fonts: TITLE_FONTS,
+    current: () => title.font,
+    set: async (name) => { await loadTitleFont(name); return buildSVG(); }
+};
+
+function parseSVGFont(svgText) {
+    const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+    const font = { glyphs: {}, defaultAdv: 378 };
+    const fontEl = doc.querySelector('font');
+    if (fontEl) font.defaultAdv = parseFloat(fontEl.getAttribute('horiz-adv-x') || 378);
+    for (const g of doc.querySelectorAll('glyph')) {
+        const u = g.getAttribute('unicode');
+        if (!u || u.length !== 1) continue;
+        const adv = parseFloat(g.getAttribute('horiz-adv-x') || font.defaultAdv);
+        font.glyphs[u] = { adv, strokes: parseGlyphStrokes(g.getAttribute('d') || '') };
+    }
+    const H = font.glyphs['H'];   // cap height, measured from H
+    if (H && H.strokes.length) {
+        const ys = H.strokes.flatMap(st => st.map(p => p.y));
+        font.capH = Math.max(...ys) - Math.min(...ys);
+    } else font.capH = 700;
+    return font;
+}
+
+// Full SVG path syntax (absolute and relative M L H V C S Q T Z), so Relief's relative
+// commands and shorthand curves load as well.
+function parseGlyphStrokes(d) {
+    const STEPS = 8;
+    const strokes = [];
+    const tokens = d.match(/[MmLlHhVvCcSsQqTtZz]|-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) || [];
+    let i = 0, cmd = null, x = 0, y = 0, sx = 0, sy = 0, lastCtrl = null, lastCmd = '';
+    const num = () => parseFloat(tokens[i++]);
+    const isNum = () => i < tokens.length && !/^[a-z]$/i.test(tokens[i]);
+    const add = (px, py) => { strokes[strokes.length - 1].push({ x: px, y: py }); };
+    const cubic = (x1, y1, x2, y2, x3, y3) => {
+        const x0 = x, y0 = y;
+        for (let k = 1; k <= STEPS; k++) {
+            const t = k / STEPS, a = (1 - t) ** 3, b = 3 * t * (1 - t) ** 2, c = 3 * t * t * (1 - t), e = t ** 3;
+            add(a * x0 + b * x1 + c * x2 + e * x3, a * y0 + b * y1 + c * y2 + e * y3);
+        }
+    };
+    while (i < tokens.length) {
+        if (/^[a-z]$/i.test(tokens[i])) cmd = tokens[i++];
+        else if (cmd === null) { i++; continue; }
+        const up = cmd.toUpperCase(), rel = cmd !== up;
+        const ox = rel ? x : 0, oy = rel ? y : 0;
+        if (up === 'Z') {
+            if (strokes.length && strokes[strokes.length - 1].length) add(sx, sy);
+            x = sx; y = sy; lastCmd = 'Z'; lastCtrl = null; cmd = null;
+            continue;
+        }
+        if (!isNum()) { cmd = null; continue; }
+        if (up === 'M') {
+            x = ox + num(); y = oy + num(); sx = x; sy = y;
+            strokes.push([{ x, y }]);
+            cmd = rel ? 'l' : 'L'; lastCtrl = null; lastCmd = 'M';
+            continue;
+        }
+        if (!strokes.length) strokes.push([{ x, y }]);
+        if (up === 'L') { x = ox + num(); y = oy + num(); add(x, y); lastCtrl = null; }
+        else if (up === 'H') { x = ox + num(); add(x, y); lastCtrl = null; }
+        else if (up === 'V') { y = oy + num(); add(x, y); lastCtrl = null; }
+        else if (up === 'C') {
+            const x1 = ox + num(), y1 = oy + num(), x2 = ox + num(), y2 = oy + num(), x3 = ox + num(), y3 = oy + num();
+            cubic(x1, y1, x2, y2, x3, y3); lastCtrl = [x2, y2]; x = x3; y = y3;
+        } else if (up === 'S') {
+            const [x1, y1] = lastCtrl && 'CS'.includes(lastCmd) ? [2 * x - lastCtrl[0], 2 * y - lastCtrl[1]] : [x, y];
+            const x2 = ox + num(), y2 = oy + num(), x3 = ox + num(), y3 = oy + num();
+            cubic(x1, y1, x2, y2, x3, y3); lastCtrl = [x2, y2]; x = x3; y = y3;
+        } else if (up === 'Q' || up === 'T') {
+            let qx, qy;
+            if (up === 'Q') { qx = ox + num(); qy = oy + num(); }
+            else [qx, qy] = lastCtrl && 'QT'.includes(lastCmd) ? [2 * x - lastCtrl[0], 2 * y - lastCtrl[1]] : [x, y];
+            const x3 = ox + num(), y3 = oy + num();
+            cubic(x + 2 / 3 * (qx - x), y + 2 / 3 * (qy - y), x3 + 2 / 3 * (qx - x3), y3 + 2 / 3 * (qy - y3), x3, y3);
+            lastCtrl = [qx, qy]; x = x3; y = y3;
+        } else { i++; continue; }   // arcs are not used by the bundled fonts
+        lastCmd = up;
+    }
+    return strokes.filter(st => st.length > 1);
+}
+
+function titleText() {
+    const d = new Date();
+    return `Watershed · seed ${state.masterSeed} · ${d.getMonth() + 1}.${d.getDate()}.${String(d.getFullYear()).slice(-2)}`;
+}
+
+// Canvas px → mm on paper, as the plot pop-ups fit the sheet: 11×17 with a 15 mm margin,
+// whichever way round fits larger (within about 1% of A3).
+function titleMmPerPx() {
+    const long = 431.8 - 30, short = 279.4 - 30;
+    return Math.max(Math.min(long / CS, short / SH), Math.min(short / CS, long / SH));
+}
+
+// The title as polylines in sheet coordinates, centred, its baseline fromBottom % up the sheet.
+function titleStrokes() {
+    if (!title.show || !titleFont) return [];
+    const capPx = title.sizeMm / titleMmPerPx();
+    const k = capPx / titleFont.capH;
+    const baseline = SH * (1 - title.fromBottom / 100);
+    const adv = ch => titleFont.glyphs[ch] ? titleFont.glyphs[ch].adv : titleFont.defaultAdv * 0.6;
+    const raw = [];
+    let penX = 0;
+    for (const ch of titleText()) {
+        if (ch === '·') {   // middle dot: a small diamond at mid-cap height
+            const mid = titleFont.capH / 2, r = titleFont.capH * 0.06, cx = penX + adv(ch) * 0.5;
+            raw.push([[cx - r, mid], [cx, mid + r], [cx + r, mid], [cx, mid - r], [cx - r, mid]]
+                .map(([px, py]) => ({ x: px * k, y: baseline - py * k })));
+            penX += adv(ch);
+            continue;
+        }
+        const g = titleFont.glyphs[ch];
+        if (g) for (const st of g.strokes) raw.push(st.map(p => ({ x: (penX + p.x) * k, y: baseline - p.y * k })));
+        penX += g ? g.adv : titleFont.defaultAdv;
+    }
+    const xShift = (CS - penX * k) / 2;
+    return raw.map(st => st.map(p => ({ x: p.x + xShift, y: p.y })));
+}
+
+function applyPaper() {
+    const key = PAPER_KEYS[ui.paper];
+    // 'original' is the tight crop: the same PAD margin on all four sides, so there is no room
+    // for the title. It turns the title off there, and back to how it was on any other paper.
+    if (key !== lastPaper) {
+        if (key === 'original') { title.showElsewhere = title.show; title.show = false; }
+        else if (lastPaper === 'original') title.show = title.showElsewhere !== undefined ? title.showElsewhere : true;
+        lastPaper = key;
+        syncTitleControls();
+    }
+    SH = Math.max(CS, Math.round(CS / PAPERS[key].ratio));
+    OY = Math.round((SH - CS) / 2);
+    if (typeof width !== 'undefined' && width && height !== SH) resizeCanvas(CS, SH);
+    try { localStorage.setItem(PAPER_KEY, PAPER_KEYS[ui.paper]); } catch (e) { /* private mode */ }
+}
 const PAPER = '#F7E6D4';
 const INK = '#1A1613';
 const INK_RGB = [26, 22, 19];
@@ -11,6 +194,7 @@ const RED = '#A93B2A';
 const TBASE = [640, 288, 128, 56]; // Sparse / Medium / Dense / Flood
 
 const CONTROL_DEFS = [
+    { key: 'paper',     label: 'Paper',     opts: Object.values(PAPERS).map(p => p.label), def: 0, setting: true },
     { key: 'folds',     label: 'Folds',     opts: ['random', '2', '3', '4'],              def: 0 },
     { key: 'character', label: 'Character', opts: ['Soft', 'Mixed', 'Sharp'],             def: 1 },
     { key: 'rough',     label: 'Roughness', opts: ['Low', 'Med', 'High'],                 def: 1 },
@@ -21,7 +205,9 @@ const CONTROL_DEFS = [
     { key: 'wobble',    label: 'Wobble',    opts: ['Off', 'On'],                          def: 0 }
 ];
 
-const ui = { folds: 0, character: 1, rough: 1, density: 2, detail: 1, contours: 1, basins: 1, wobble: 0 };
+const ui = {
+    paper: (() => { try { const i = PAPER_KEYS.indexOf(localStorage.getItem(PAPER_KEY)); return i >= 0 ? i : 0; } catch (e) { return 0; } })(),
+    folds: 0, character: 1, rough: 1, density: 2, detail: 1, contours: 1, basins: 1, wobble: 0 };
 
 const state = {
     masterSeed: 1,
@@ -509,6 +695,8 @@ function buildContours() {
 
 function regenerate(newSeed) {
     if (newSeed) state.masterSeed = Math.floor(Math.random() * 1e9);
+    applyPaper();
+    updateSeedDisplay();
     randomSeed(state.masterSeed);
     rollTerrain();
     buildGrid();
@@ -550,6 +738,8 @@ function signatureText() {
 
 function renderAll() {
     background(PAPER);
+    push();
+    translate(0, OY);   // the square piece sits centred on the paper-shaped sheet
     noFill();
     // contours (whisper apparatus)
     if (state.contours.length) {
@@ -570,16 +760,20 @@ function renderAll() {
         strokeWeight(2.6);
         for (const pl of state.divide) drawPoly(pl);
     }
-    // border + signature
+    // border
     stroke(INK);
     strokeWeight(2.2);
     rect(PAD, PAD, CS - 2 * PAD, CS - 2 * PAD);
-    noStroke();
-    fill(INK);
-    textSize(26);
-    textAlign(LEFT, BASELINE);
-    text(signatureText(), PAD, CS - PAD + 44);
+    pop();
+    // title (sheet coordinates)
+    stroke(TITLE_SCREEN_COLOR);
+    strokeWeight(1.2);
     noFill();
+    for (const st of titleStrokes()) {
+        beginShape();
+        for (const p of st) vertex(p.x, p.y);
+        endShape();
+    }
 }
 
 function syncControlButtons() {
@@ -590,7 +784,7 @@ function syncControlButtons() {
 
 function randomizeAll() {
     for (const def of CONTROL_DEFS) {
-        if (def.key === 'detail' || def.key === 'wobble') continue;
+        if (def.key === 'detail' || def.key === 'wobble' || def.setting) continue;   // paper is a setting, not part of the piece
         ui[def.key] = Math.floor(Math.random() * def.opts.length);
     }
     syncControlButtons();
@@ -624,13 +818,213 @@ function setupControls() {
     document.getElementById('btn-svg').addEventListener('click', () => exportSVG());
     document.getElementById('btn-png').addEventListener('click', () => exportPNG(1));
     document.getElementById('btn-png4').addEventListener('click', () => exportPNG(4));
+    setupPresets();
+    setupTitleControls();
 }
+
+// Title section of the sidebar: show, font, cap height (mm on paper), distance from the bottom.
+// These only re-draw; they never re-run the simulation.
+const titleCtrl = {};
+function setupTitleControls() {
+    const panel = document.getElementById('controls');
+    const head = document.createElement('div');
+    head.className = 'title-head';
+    head.textContent = 'Title (second pass)';
+    panel.appendChild(head);
+    const row = (label, el) => {
+        const r = document.createElement('div');
+        r.className = 'ctrl';
+        const lab = document.createElement('span');
+        lab.className = 'ctrl-name';
+        lab.textContent = label;
+        r.appendChild(lab); r.appendChild(el);
+        panel.appendChild(r);
+        return r;
+    };
+    const showBtn = document.createElement('select');
+    showBtn.className = 'ctrl-val ctrl-select';
+    showBtn.setAttribute('aria-label', 'Show title');
+    showBtn.add(new Option('On', 'on')); showBtn.add(new Option('Off', 'off'));
+    showBtn.addEventListener('change', () => { title.show = showBtn.value === 'on'; syncTitleControls(); renderAll(); });
+    row('Show', showBtn);
+    const fontBtn = document.createElement('select');
+    fontBtn.className = 'ctrl-val ctrl-select';
+    fontBtn.setAttribute('aria-label', 'Title font');
+    TITLE_FONTS.forEach(f => fontBtn.add(new Option(f.label, f.id)));
+    fontBtn.addEventListener('change', () => loadTitleFont(fontBtn.value));
+    row('Font', fontBtn);
+    const slider = (label, key, min, max, step, unit) => {
+        const wrap = document.createElement('span');
+        wrap.className = 'title-range';
+        const input = document.createElement('input');
+        Object.assign(input, { type: 'range', min, max, step });
+        const val = document.createElement('span');
+        val.className = 'ctrl-val';
+        input.addEventListener('input', () => { title[key] = +input.value; syncTitleControls(); renderAll(); });
+        wrap.appendChild(input); wrap.appendChild(val);
+        row(label, wrap);
+        return { input, val, unit };
+    };
+    Object.assign(titleCtrl, {
+        showBtn, fontBtn,
+        size: slider('Cap height', 'sizeMm', 1.5, 6, 0.1, ' mm'),
+        bottom: slider('From bottom', 'fromBottom', 0.5, 30, 0.5, '%')
+    });
+    syncTitleControls();
+}
+
+function syncTitleControls() {
+    if (!titleCtrl.showBtn) return;
+    titleCtrl.showBtn.value = title.show ? 'on' : 'off';
+    titleCtrl.fontBtn.value = title.font;
+    for (const [c, key] of [[titleCtrl.size, 'sizeMm'], [titleCtrl.bottom, 'fromBottom']]) {
+        c.input.value = title[key];
+        c.val.textContent = title[key] + c.unit;
+    }
+}
+
+// --- presets: seed + settings, saved by name (same scheme as Drift, Attrition, Interference, Gather and the redaction plotter) ---
+// Stored in localStorage under PRESETS_KEY as { name: preset }. Settings are kept by their option
+// labels (e.g. "Broad"), not indexes, so a preset still loads if an option list is reordered.
+const PRESETS_KEY = 'watershedPresets';
+
+function readPresets() {
+    try { return JSON.parse(localStorage.getItem(PRESETS_KEY) || '{}') || {}; } catch (e) { return {}; }
+}
+function writePresets(p) {
+    try { localStorage.setItem(PRESETS_KEY, JSON.stringify(p)); } catch (e) { alert('Could not save presets: ' + e.message); }
+}
+
+function getPreset() {
+    const settings = {};
+    for (const def of CONTROL_DEFS) if (def.key !== 'paper') settings[def.key] = def.opts[ui[def.key]];
+    const { showElsewhere, ...t } = title;
+    return { seed: state.masterSeed, paper: PAPER_KEYS[ui.paper], settings, title: t };
+}
+
+function applyPreset(p) {
+    if (!p || typeof p !== 'object') return false;
+    if (p.paper && PAPERS[p.paper]) ui.paper = PAPER_KEYS.indexOf(p.paper);
+    if (p.title) { lastPaper = PAPER_KEYS[ui.paper]; title.showElsewhere = undefined; }   // the preset's own title settings win
+    for (const def of CONTROL_DEFS) {
+        const v = p.settings && p.settings[def.key];
+        const i = def.opts.indexOf(v);
+        if (i >= 0) ui[def.key] = i;
+    }
+    syncControlButtons();
+    if (p.title && typeof p.title === 'object') {
+        if (typeof p.title.show === 'boolean') title.show = p.title.show;
+        if (Number.isFinite(+p.title.sizeMm)) title.sizeMm = +p.title.sizeMm;
+        if (Number.isFinite(+p.title.fromBottom)) title.fromBottom = +p.title.fromBottom;
+        if (p.title.font && p.title.font !== title.font) loadTitleFont(p.title.font);
+        syncTitleControls();
+    }
+    if (Number.isFinite(+p.seed)) state.masterSeed = +p.seed;
+    regenerate(false);   // keeps the preset's seed
+    return true;
+}
+
+function updatePresetDropdown(selected) {
+    const sel = document.getElementById('savedPresets');
+    sel.innerHTML = '<option value="">load preset…</option>';
+    for (const name of Object.keys(readPresets())) {
+        const o = document.createElement('option');
+        o.value = name; o.textContent = name;
+        sel.appendChild(o);
+    }
+    sel.value = selected || '';
+}
+
+// Default preset name: the piece's title and seed plus the time saved,
+// e.g. "Watershed · seed 535456057 · 2026-12-13 20:26".
+function presetName() {
+    const d = new Date(), p2 = n => String(n).padStart(2, '0');
+    return `Watershed · seed ${state.masterSeed} · ${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+}
+
+function updateSeedDisplay() {
+    const el = document.getElementById('seedDisplay');
+    if (el) el.textContent = state.masterSeed;
+}
+
+function downloadBlob(blob, filename) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function setupPresets() {
+    const sel = document.getElementById('savedPresets');
+    document.getElementById('btn-preset-save').addEventListener('click', () => {
+        const name = prompt('Name for this preset:', presetName());
+        if (!name) return;
+        const all = readPresets();
+        if (all[name] && !confirm(`Replace the preset "${name}"?`)) return;
+        all[name] = getPreset();
+        writePresets(all);
+        updatePresetDropdown(name);
+    });
+    sel.addEventListener('change', () => {
+        const p = readPresets()[sel.value];
+        if (p) applyPreset(p);
+    });
+    document.getElementById('btn-preset-delete').addEventListener('click', () => {
+        const name = sel.value;
+        if (!name) { alert('Select a preset to delete first.'); return; }
+        if (!confirm(`Delete the preset "${name}"?`)) return;
+        const all = readPresets();
+        delete all[name];
+        writePresets(all);
+        updatePresetDropdown();
+    });
+    document.getElementById('btn-preset-export').addEventListener('click', () => {
+        const all = readPresets();
+        if (!Object.keys(all).length) { alert('No presets to export yet. Save one first.'); return; }
+        downloadBlob(new Blob([JSON.stringify(all, null, 2)], { type: 'application/json' }), `Watershed_presets_${Date.now()}.json`);
+    });
+    const file = document.getElementById('presetFile');
+    document.getElementById('btn-preset-import').addEventListener('click', () => file.click());
+    file.addEventListener('change', (e) => {
+        const f = e.target.files[0];
+        if (!f) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+            try {
+                const imported = JSON.parse(reader.result);
+                if (!imported || typeof imported !== 'object' || Array.isArray(imported)) throw new Error('not a presets file');
+                const all = readPresets();
+                let count = 0;
+                for (const name of Object.keys(imported)) {
+                    const p = imported[name];
+                    if (!p || typeof p !== 'object' || !('seed' in p)) continue;
+                    let finalName = name;
+                    while (all[finalName]) finalName += ' (imported)';
+                    all[finalName] = p;
+                    count++;
+                }
+                writePresets(all);
+                updatePresetDropdown();
+                alert(`Imported ${count} preset(s).`);
+            } catch (err) {
+                alert('Could not import: the file is not a Watershed presets file.');
+            }
+        };
+        reader.readAsText(f);
+        e.target.value = '';   // so the same file can be imported again
+    });
+    updatePresetDropdown();
+}
+
 
 // Task 8: SVG pen passes + PNG export
 function polyToPath(pts) {
     const w = wobblePts(pts);
-    let d = `M ${w[0].x.toFixed(2)} ${w[0].y.toFixed(2)}`;
-    for (let i = 1; i < w.length; i++) d += ` L ${w[i].x.toFixed(2)} ${w[i].y.toFixed(2)}`;
+    let d = `M ${w[0].x.toFixed(2)} ${(w[0].y + OY).toFixed(2)}`;
+    for (let i = 1; i < w.length; i++) d += ` L ${w[i].x.toFixed(2)} ${(w[i].y + OY).toFixed(2)}`;
     return d;
 }
 
@@ -651,22 +1045,23 @@ function buildSVG() {
         [finePaths, midPaths, trunkPaths][s.cls].push(polyToPath(s.pts));
     }
     const dividePaths = state.divide.map(polyToPath);
-    const borderPath = `M ${PAD} ${PAD} L ${CS - PAD} ${PAD} L ${CS - PAD} ${CS - PAD} ` +
-        `L ${PAD} ${CS - PAD} L ${PAD} ${PAD}`;
+    const t = PAD + OY, b = CS - PAD + OY;
+    const borderPath = `M ${PAD} ${t} L ${CS - PAD} ${t} L ${CS - PAD} ${b} ` +
+        `L ${PAD} ${b} L ${PAD} ${t}`;
     let s = '<?xml version="1.0" encoding="UTF-8"?>\n' +
         `<svg xmlns="http://www.w3.org/2000/svg" ` +
         `xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" ` +
-        `width="${CS}" height="${CS}" viewBox="0 0 ${CS} ${CS}">\n`;
-    s += `  <rect width="${CS}" height="${CS}" fill="${PAPER}"/>\n`;
+        `width="${CS}" height="${SH}" viewBox="0 0 ${CS} ${SH}">\n`;
+    s += `  <rect width="${CS}" height="${SH}" fill="${PAPER}"/>\n`;
     s += svgPass('Border', INK, 0.9, [borderPath]);
     s += svgPass('Contours', INK, 0.35, contourPaths);
     s += svgPass('Streams-fine', INK, 0.45, finePaths);
     s += svgPass('Streams-mid', INK, 0.7, midPaths);
     s += svgPass('Streams-trunk', INK, 1.0, trunkPaths);
     s += svgPass('Divide', RED, 1.0, dividePaths);
-    s += `  <g id="Signature" inkscape:groupmode="layer" inkscape:label="Signature">\n` +
-        `    <text x="${PAD}" y="${CS - PAD + 44}" font-family="monospace" font-size="26" ` +
-        `fill="${INK}">${signatureText()}</text>\n  </g>\n`;
+    const titlePaths = titleStrokes().map(st =>
+        'M ' + st.map(p => `${p.x.toFixed(2)} ${p.y.toFixed(2)}`).join(' L '));
+    s += svgPass('Title', TITLE_COLOR, 0.5, titlePaths);
     s += '</svg>\n';
     return s;
 }
@@ -689,16 +1084,18 @@ function exportPNG(scale) {
 }
 
 function setup() {
-    const c = createCanvas(CS, CS);
+    applyPaper();
+    const c = createCanvas(CS, SH);
     c.parent('canvas-container');
     pixelDensity(1);
     noLoop();
     setupControls();
     regenerate(true);
+    loadTitleFont(title.font);
 }
 
 function draw() {}
 
 function mousePressed() {
-    if (mouseX >= 0 && mouseX <= CS && mouseY >= 0 && mouseY <= CS) regenerate(true);
+    if (mouseX >= 0 && mouseX <= CS && mouseY >= 0 && mouseY <= SH) regenerate(true);
 }
